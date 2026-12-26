@@ -1,56 +1,112 @@
+"""Adapted from the Streamlit chatbot template for Mneme."""
 import streamlit as st
-from openai import OpenAI
+from openai import OpenAI, OpenAIError
 
-# Show title and description.
-st.title("💬 Chatbot")
-st.write(
-    "This is a simple chatbot that uses OpenAI's GPT-3.5 model to generate responses. "
-    "To use this app, you need to provide an OpenAI API key, which you can get [here](https://platform.openai.com/account/api-keys). "
-    "You can also learn how to build this app step by step by [following our tutorial](https://docs.streamlit.io/develop/tutorials/llms/build-conversational-apps)."
-)
+from memory import Memory, answer, extract
 
-# Ask user for their OpenAI API key via `st.text_input`.
-# Alternatively, you can store the API key in `./.streamlit/secrets.toml` and access it
-# via `st.secrets`, see https://docs.streamlit.io/develop/concepts/connections/secrets-management
-openai_api_key = st.text_input("OpenAI API Key", type="password")
-if not openai_api_key:
-    st.info("Please add your OpenAI API key to continue.", icon="🗝️")
-else:
+st.set_page_config(page_title="Mneme · Memoria di progetto", page_icon="◈", layout="wide")
+state = st.session_state
+state.setdefault("brain", Memory())
+state.setdefault("history", [])
+state.setdefault("hits", [])
+state.setdefault("version", 0)
+brain = state.brain
 
-    # Create an OpenAI client.
-    client = OpenAI(api_key=openai_api_key)
 
-    # Create a session state variable to store the chat messages. This ensures that the
-    # messages persist across reruns.
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+def reset(replacement=None):
+    if replacement is not None:
+        state.brain = replacement
+    state.history = []
+    state.hits = []
+    state.version += 1
+    st.rerun()
 
-    # Display the existing chat messages via `st.chat_message`.
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
 
-    # Create a chat input field to allow the user to enter a message. This will display
-    # automatically at the bottom of the page.
-    if prompt := st.chat_input("What is up?"):
+with st.sidebar:
+    st.title("◈ Mneme")
+    st.caption("ASSISTENTE DI PROGETTO")
+    cloud = st.toggle("Usa OpenAI")
+    key = ""
+    if cloud:
+        st.warning("Invia domanda, note da indicizzare e fino a 4 messaggi a OpenAI. Possibili costi API.")
+        key = st.text_input("Chiave API personale", type="password")
+    automatic = st.toggle("Impara dalle frasi", value=True)
+    st.caption("Salvo anche frasi come «Il budget è 8.000 €». Il formato tema: valore salva sempre.")
+    if st.button("＋ Nuova chat", use_container_width=True):
+        reset()
+    if st.button("Carica esempio Atlas", disabled=bool(brain.notes), use_container_width=True):
+        reset(Memory({"scadenza atlas": "15 maggio", "responsabile atlas": "Elena",
+                      "budget atlas": "42.000 €"}))
+    st.divider()
+    st.caption("ARCHIVIO PERSONALE")
+    st.download_button("Esporta note", brain.dump(), "mneme.json", "application/json")
+    archive = st.file_uploader("Ripristina in una memoria vuota", type="json", key=f"load{state.version}")
+    if archive and st.button("Importa", disabled=bool(brain.notes)):
+        try:
+            reset(Memory.restore(archive.getvalue()))
+        except (ValueError, RecursionError):
+            st.error("Archivio non valido.")
+    if st.checkbox("Confermo la cancellazione", key=f"clear{state.version}"):
+        if st.button("Cancella note e chat"):
+            reset(Memory())
 
-        # Store and display the current prompt.
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
+chat, panel = st.columns([1.7, 1], gap="large")
+with panel:
+    st.subheader(f"Memoria · {len(brain.notes)}/50")
+    st.caption("Le modifiche manuali aprono una nuova chat.")
+    for i, (topic, value) in enumerate(reversed(brain.notes.items())):
+        with st.container(border=True):
+            st.text(topic.upper())
+            st.text(value)
+            with st.expander("Gestisci"):
+                uid = f"{state.version}-{i}"
+                updated = st.text_area("Valore", value, key="v"+uid, max_chars=1500)
+                left, right = st.columns(2)
+                if left.button("Aggiorna", key="u"+uid, disabled=not updated.strip()):
+                    brain.put(topic, updated)
+                    reset()
+                if right.button("Elimina", key="d"+uid):
+                    brain.forget(topic)
+                    reset()
+    if state.hits:
+        st.subheader("Fonti dell’ultima risposta")
+        for score, note in state.hits:
+            st.text(note)
+            st.progress(min(1., score), text=f"Similarità coseno · {score:.2f}")
 
-        # Generate a response using the OpenAI API.
-        stream = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": m["role"], "content": m["content"]}
-                for m in st.session_state.messages
-            ],
-            stream=True,
-        )
-
-        # Stream the response to the chat using `st.write_stream`, then store it in 
-        # session state.
-        with st.chat_message("assistant"):
-            response = st.write_stream(stream)
-        st.session_state.messages.append({"role": "assistant", "content": response})
+with chat:
+    st.caption("OPENAI   /   EMBEDDING + LLM" if cloud else "LOCALE   /   RICERCA TF-IDF")
+    st.title("Il filo del progetto")
+    st.write("Riparti dalle decisioni già prese, anche in una nuova chat.")
+    if not state.history:
+        st.info("Prova «Scadenza Atlas: 15 maggio», poi chiedi «Quando è il rilascio di Atlas?»")
+    for role, message in state.history:
+        with st.chat_message(role):
+            st.text(message)
+    prompt = st.chat_input("Scrivi un aggiornamento o fai una domanda…", max_chars=1500,
+                           disabled=cloud and not key.strip())
+    st.caption("Memoria di sessione · Esporta le note prima di ricaricare la pagina.")
+    if prompt and prompt.strip():
+        note = extract(prompt, automatic)
+        state.hits = []
+        if note:
+            try:
+                changed = note[0] in brain.notes
+                brain.put(*note)
+                if changed:
+                    state.history = []
+                state.version += 1
+                reply = ("Aggiornato" if changed else "Memorizzato") + f" · {note[0]} → {note[1]}"
+            except ValueError as error:
+                reply = str(error)
+        else:
+            try:
+                client = OpenAI(api_key=key.strip(), timeout=25, max_retries=1) if cloud else None
+                with st.spinner("Cerco nelle conversazioni…"):
+                    state.hits = brain.search(prompt, client)
+                    reply = answer(prompt, state.hits, state.history, client)
+            except OpenAIError:
+                st.error("Servizio non disponibile. Verifica chiave, credito e connessione.")
+                st.stop()
+        state.history = (state.history + [("user", prompt), ("assistant", reply)])[-12:]
+        st.rerun()
